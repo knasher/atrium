@@ -767,13 +767,15 @@ impl<S: AsyncBlockStoreRead> Tree<S> {
                 match e {
                     Located::InSubtree(cid) => {
                         let node = Node::read_from(&mut self.storage, cid).await?;
-                        for entry in node.entries.iter().rev() {
+                        // The node is owned, so its keys move onto the stack
+                        // rather than being cloned there.
+                        for entry in node.entries.into_iter().rev() {
                             match entry {
                                 NodeEntry::Tree(entry) => {
-                                    stack.push(Located::InSubtree(*entry));
+                                    stack.push(Located::InSubtree(entry));
                                 }
                                 NodeEntry::Leaf(entry) => {
-                                    stack.push(Located::Entry((entry.key.clone(), entry.value)));
+                                    stack.push(Located::Entry((entry.key, entry.value)));
                                 }
                             }
                         }
@@ -1037,21 +1039,34 @@ impl Node {
         // than `MAX_KEY_BYTES_PER_BLOCK_BYTE` times its own length in keys.
         check_node_keys(&node, bytes.len())?;
 
-        let mut entries = vec![];
-        if let Some(left) = &node.left {
-            entries.push(NodeEntry::Tree(*left));
+        // Sized exactly, and each schema entry moved rather than cloned, so a
+        // node holds one copy of each key and no spare capacity.
+        let subtrees = node.entries.iter().filter(|e| e.tree.is_some()).count();
+        let len = usize::from(node.left.is_some())
+            .saturating_add(node.entries.len())
+            .saturating_add(subtrees);
+        let mut entries = Vec::with_capacity(len);
+        if let Some(left) = node.left {
+            entries.push(NodeEntry::Tree(left));
         }
 
-        let mut prev_key = vec![];
-        for entry in &node.entries {
-            let parsed_entry = TreeEntry::parse(entry.clone(), &prev_key)?;
-            prev_key = parsed_entry.key.as_bytes().to_vec();
+        // The previous leaf's index, so its key is read in place rather than
+        // copied once per entry.
+        let mut prev_leaf: Option<usize> = None;
+        for entry in node.entries {
+            let tree = entry.tree;
+            let prev_key = match prev_leaf.and_then(|i| entries.get(i)) {
+                Some(NodeEntry::Leaf(leaf)) => leaf.key.as_bytes(),
+                _ => &[],
+            };
+            let parsed_entry = TreeEntry::parse(entry, prev_key)?;
 
+            prev_leaf = Some(entries.len());
             entries.push(NodeEntry::Leaf(parsed_entry));
 
             // Nested subtrees are located to the right of the entry.
-            if let Some(tree) = &entry.tree {
-                entries.push(NodeEntry::Tree(*tree));
+            if let Some(tree) = tree {
+                entries.push(NodeEntry::Tree(tree));
             }
         }
 
@@ -1331,8 +1346,11 @@ impl TreeEntry {
         } else if prev_key.len() < entry.prefix_len {
             return Err(Error::InvalidPrefixLen);
         } else {
-            let mut key_bytes = prev_key[..entry.prefix_len].to_vec();
-            key_bytes.extend(entry.key_suffix);
+            // Allocated at the key's exact length. Copying the prefix and then
+            // extending it would reallocate to about twice that.
+            let mut key_bytes = Vec::with_capacity(len);
+            key_bytes.extend_from_slice(&prev_key[..entry.prefix_len]);
+            key_bytes.extend_from_slice(&entry.key_suffix);
             key_bytes
         };
 
@@ -1859,6 +1877,68 @@ mod test {
         let node = node_reusing(&prefixes_at_the_limit(200));
         assert_eq!(node_stats(&node).unwrap().key_bytes, MAX_KEY_BYTES_PER_BLOCK_BYTE * node.len());
         assert_eq!(Node::parse(&node).unwrap().leaves().count(), 201);
+    }
+
+    /// A parsed node holds each rebuilt key, and its entry list, at exactly
+    /// the size it needs. Copying a key's prefix and then extending it used
+    /// to leave each key with about twice its length in capacity.
+    #[test]
+    fn a_parsed_node_holds_its_keys_at_their_exact_size() {
+        let node = Node::parse(&node_reusing(&prefixes_at_the_limit(200))).unwrap();
+        assert_eq!(node.entries.capacity(), node.entries.len());
+        for leaf in node.leaves() {
+            assert_eq!(leaf.key.capacity(), leaf.key.len());
+        }
+    }
+
+    /// The entry list is sized from the left link, the leaves, and each
+    /// leaf's right subtree, and keeps them in order.
+    #[test]
+    fn a_parsed_node_sizes_its_entries_from_its_links() {
+        let entry = |prefix_len, key_suffix: &[u8], tree| schema::TreeEntry {
+            prefix_len,
+            key_suffix: key_suffix.to_vec(),
+            value: tiny_cid(),
+            tree,
+        };
+        let sub = value_cid();
+        let block = serde_ipld_dagcbor::to_vec(&schema::Node {
+            left: Some(sub),
+            entries: vec![
+                entry(0, b"a/1", Some(sub)),
+                entry(2, b"2", None),
+                entry(2, b"3", Some(sub)),
+            ],
+        })
+        .unwrap();
+
+        let node = Node::parse(&block).unwrap();
+        assert_eq!(node.entries.capacity(), node.entries.len());
+        let shape: Vec<Option<&str>> = node
+            .entries
+            .iter()
+            .map(|e| match e {
+                NodeEntry::Tree(_) => None,
+                NodeEntry::Leaf(leaf) => Some(leaf.key.as_str()),
+            })
+            .collect();
+        assert_eq!(shape, [None, Some("a/1"), None, Some("a/2"), Some("a/3"), None]);
+    }
+
+    /// `entries()` moves each key out of its node rather than cloning it, and
+    /// still yields every key of a many-layered tree once, in order.
+    #[tokio::test]
+    async fn entries_yields_every_key_of_a_deep_tree_in_order() {
+        let mut tree = Tree::create(MemoryBlockStore::new()).await.unwrap();
+        let mut keys: Vec<String> =
+            (0..500).map(|i| format!("com.example.record/k{i:04}")).collect();
+        for key in keys.iter().rev() {
+            tree.add(key, value_cid()).await.unwrap();
+        }
+        let got = tree.entries().try_collect::<Vec<_>>().await.unwrap();
+        keys.sort();
+        assert_eq!(got.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>(), keys);
+        assert!(got.iter().all(|(_, v)| *v == value_cid()));
     }
 
     #[test]
