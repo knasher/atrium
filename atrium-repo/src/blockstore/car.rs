@@ -96,6 +96,13 @@ impl<R: AsyncRead + AsyncSeek + Unpin> CarStore<R> {
     pub fn roots(&self) -> impl Iterator<Item = Cid> {
         self.header.roots.clone().into_iter()
     }
+
+    /// The length of the block under `cid`, from the index built at
+    /// [`open`](Self::open), without reading it. `None` if the CAR holds no
+    /// such block.
+    pub fn block_len(&self, cid: &Cid) -> Option<usize> {
+        self.index.get(cid).map(|(_, len)| *len)
+    }
 }
 
 impl<S: AsyncRead + AsyncWrite + AsyncSeek + Send + Unpin> CarStore<S> {
@@ -219,6 +226,27 @@ mod test {
 
         let mut bs = CarStore::open(Cursor::new(&mut mem)).await.unwrap();
         assert_eq!(bs.read_block(cid).await.unwrap(), STR);
+    }
+
+    #[tokio::test]
+    async fn block_len_reads_the_index_without_reading_the_block() {
+        const STR1: &[u8] = b"the quick brown fox";
+        const STR2: &[u8] = b"jumps over the lazy dog, twice over";
+
+        let mut mem = Vec::new();
+        let mut bs = CarStore::create(Cursor::new(&mut mem)).await.unwrap();
+        let cid1 = bs.write_block(DAG_CBOR, SHA2_256, STR1).await.unwrap();
+        let cid2 = bs.write_block(DAG_CBOR, SHA2_256, STR2).await.unwrap();
+
+        let mut bs = CarStore::open(Cursor::new(&mut mem)).await.unwrap();
+        for cid in [cid1, cid2] {
+            let len = bs.read_block(cid).await.unwrap().len();
+            assert_eq!(bs.block_len(&cid), Some(len));
+        }
+
+        let mut other = MemoryBlockStore::new();
+        let absent = other.write_block(DAG_CBOR, SHA2_256, b"not in the CAR").await.unwrap();
+        assert_eq!(bs.block_len(&absent), None);
     }
 
     #[tokio::test]
