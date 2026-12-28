@@ -12,7 +12,7 @@ use crate::{
     },
     types::{
         AuthorizationCodeChallengeMethod, AuthorizationResponseType, AuthorizeOptions,
-        CallbackParams, OAuthAuthorizationServerMetadata, OAuthClientMetadata,
+        CallbackOptions, CallbackParams, OAuthAuthorizationServerMetadata, OAuthClientMetadata,
         OAuthPusehedAuthorizationRequestResponse, PushedAuthorizationRequestParameters,
         TryIntoOAuthClientMetadata,
     },
@@ -250,17 +250,28 @@ where
         } else {
             // now "the use of PAR is *mandatory* for all clients"
             // https://github.com/bluesky-social/proposals/tree/main/0004-oauth#framework
-            todo!()
+            Err(Error::Authorize("server does not support PAR, which atproto requires".into()))
         }
     }
     /// Handle the callback from the authorization server.
     ///
     /// This method will exchange the authorization code for an access token and store the session,
     /// and return the [`OAuthSession`] and the application state.
+    ///
+    /// If [`authorize`](Self::authorize) was called with a `redirect_uri` other than the first
+    /// one of the client metadata, pass the same URI in [`CallbackOptions::redirect_uri`].
     pub async fn callback(
         &self,
         params: CallbackParams,
+        options: CallbackOptions,
     ) -> Result<(OAuthSession<T, D, H, S1>, Option<String>)> {
+        // The token request must use the `redirect_uri` of the authorization request: the one in
+        // the options, or else the first one of the client metadata, as in `authorize`.
+        let Some(redirect_uri) =
+            options.redirect_uri.or_else(|| self.client_metadata.redirect_uris.first().cloned())
+        else {
+            return Err(Error::Callback("no `redirect_uri` in the client metadata".into()));
+        };
         let Some(state_key) = params.state else {
             return Err(Error::Callback("missing `state` parameter".into()));
         };
@@ -287,19 +298,14 @@ where
         }
         let server =
             self.server_factory.build_from_metadata(state.dpop_key.clone(), metadata.clone())?;
-        match server.exchange_code(&params.code, &state.verifier).await {
-            Ok(token_set) => {
-                let sub = token_set.sub.clone();
-                self.session_registry
-                    .set(sub.clone(), Session { dpop_key: state.dpop_key.clone(), token_set })
-                    .await
-                    .map_err(|e| Error::SessionStore(Box::new(e)))?;
-                Ok((self.create_session(server, &sub).await?, state.app_state))
-            }
-            Err(_) => {
-                todo!()
-            }
-        }
+        let token_set =
+            server.exchange_code(&params.code, &state.verifier, Some(&redirect_uri)).await?;
+        let sub = token_set.sub.clone();
+        self.session_registry
+            .set(sub.clone(), Session { dpop_key: state.dpop_key.clone(), token_set })
+            .await
+            .map_err(|e| Error::SessionStore(Box::new(e)))?;
+        Ok((self.create_session(server, &sub).await?, state.app_state))
     }
     /// Load a stored session by giving the subject DID.
     ///
@@ -345,5 +351,169 @@ where
         // https://datatracker.ietf.org/doc/html/rfc7636#section-4.1
         let verifier = [generate_nonce(), generate_nonce()].join("");
         (URL_SAFE_NO_PAD.encode(Sha256::digest(&verifier)), verifier)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::{session::MemorySessionStore, state::MemoryStateStore};
+    use crate::tests::{
+        MockDidResolver, NoopHandleResolver, client_metadata, dpop_key, oauth_resolver,
+        protected_resource_metadata, server_metadata,
+    };
+    use atrium_common::store::Store;
+    use atrium_xrpc::http::{Request, Response, StatusCode, header::CONTENT_TYPE};
+    use std::sync::Mutex;
+
+    // Serves the metadata of a PDS (aud.example.com) and of its authorization server
+    // (iss.example.com). The server has no PAR endpoint, and it rejects every token request
+    // after recording its body.
+    #[derive(Default)]
+    struct MockHttpClient {
+        token_requests: Mutex<Vec<Vec<u8>>>,
+    }
+
+    impl HttpClient for MockHttpClient {
+        async fn send_http(
+            &self,
+            request: Request<Vec<u8>>,
+        ) -> core::result::Result<
+            Response<Vec<u8>>,
+            Box<dyn std::error::Error + Send + Sync + 'static>,
+        > {
+            let (status, body) = match (request.uri().host(), request.uri().path()) {
+                (Some("aud.example.com"), "/.well-known/oauth-protected-resource") => {
+                    (StatusCode::OK, serde_json::to_vec(&protected_resource_metadata())?)
+                }
+                (Some("iss.example.com"), "/.well-known/oauth-authorization-server") => {
+                    (StatusCode::OK, serde_json::to_vec(&server_metadata())?)
+                }
+                (Some("iss.example.com"), "/token") => {
+                    self.token_requests
+                        .lock()
+                        .expect("lock should not be poisoned")
+                        .push(request.body().clone());
+                    (
+                        StatusCode::BAD_REQUEST,
+                        serde_json::to_vec(&serde_json::json!({ "error": "invalid_grant" }))?,
+                    )
+                }
+                _ => (StatusCode::NOT_FOUND, Vec::new()),
+            };
+            Ok(Response::builder()
+                .status(status)
+                .header(CONTENT_TYPE, "application/json")
+                .body(body)?)
+        }
+    }
+
+    type TestOAuthClient = OAuthClient<
+        MemoryStateStore,
+        MemorySessionStore,
+        MockDidResolver,
+        NoopHandleResolver,
+        MockHttpClient,
+    >;
+
+    fn oauth_client() -> TestOAuthClient {
+        let http_client = Arc::new(MockHttpClient::default());
+        let client_metadata = client_metadata();
+        let resolver = Arc::new(oauth_resolver(Arc::clone(&http_client)));
+        let server_factory = Arc::new(OAuthServerFactory::new(
+            client_metadata.clone(),
+            Arc::clone(&resolver),
+            Arc::clone(&http_client),
+            None,
+        ));
+        let session_registry = Arc::new(SessionRegistry::new(
+            MemorySessionStore::default(),
+            Arc::clone(&server_factory),
+        ));
+        OAuthClient {
+            client_metadata,
+            keyset: None,
+            resolver,
+            server_factory,
+            state_store: MemoryStateStore::default(),
+            session_registry,
+            http_client,
+        }
+    }
+
+    // Stores an authorization state for iss.example.com, and returns the parameters that the
+    // authorization server would redirect back with.
+    async fn prepare_callback(client: &TestOAuthClient, state_key: &str) -> CallbackParams {
+        let state_data = InternalStateData {
+            iss: String::from("https://iss.example.com"),
+            dpop_key: dpop_key(),
+            verifier: String::from("verifier"),
+            app_state: None,
+        };
+        client.state_store.set(state_key.into(), state_data).await.expect("set should succeed");
+        CallbackParams {
+            code: String::from("code"),
+            state: Some(state_key.into()),
+            iss: Some(String::from("https://iss.example.com")),
+        }
+    }
+
+    // Runs a callback, and returns the `redirect_uri` sent in its token request.
+    async fn token_request_redirect_uri(options: CallbackOptions) -> String {
+        let client = oauth_client();
+        let params = prepare_callback(&client, "state").await;
+        assert!(client.callback(params, options).await.is_err(), "callback should fail");
+        let token_requests =
+            client.http_client.token_requests.lock().expect("lock should not be poisoned");
+        let [body] = token_requests.as_slice() else {
+            panic!("expected one token request, got {}", token_requests.len());
+        };
+        let form: Vec<(String, String)> =
+            serde_html_form::from_bytes(body).expect("body should be a form");
+        form.into_iter()
+            .find_map(|(key, value)| (key == "redirect_uri").then_some(value))
+            .expect("token request should have a redirect_uri")
+    }
+
+    #[tokio::test]
+    async fn authorize_without_par_endpoint() {
+        let client = oauth_client();
+        let err = client
+            .authorize("https://aud.example.com", AuthorizeOptions::default())
+            .await
+            .expect_err("authorize should fail");
+        assert!(matches!(err, Error::Authorize(_)), "unexpected error: {err:?}");
+    }
+
+    #[tokio::test]
+    async fn callback_sends_first_redirect_uri_by_default() {
+        let redirect_uri = token_request_redirect_uri(CallbackOptions::default()).await;
+        assert_eq!(redirect_uri, "http://127.0.0.1/");
+    }
+
+    #[tokio::test]
+    async fn callback_sends_given_redirect_uri() {
+        let options = CallbackOptions { redirect_uri: Some(String::from("http://[::1]/")) };
+        assert_eq!(token_request_redirect_uri(options).await, "http://[::1]/");
+    }
+
+    #[tokio::test]
+    async fn callback_with_rejected_code() {
+        let client = oauth_client();
+        let state_key = String::from("state");
+        let params = prepare_callback(&client, &state_key).await;
+        let Err(err) = client.callback(params, CallbackOptions::default()).await else {
+            panic!("callback should fail");
+        };
+        assert!(
+            matches!(
+                err,
+                Error::ServerAgent(crate::server_agent::Error::HttpStatusWithBody(status, _))
+                    if status == StatusCode::BAD_REQUEST
+            ),
+            "unexpected error: {err:?}"
+        );
+        // The state is used up, so the callback can't be replayed.
+        assert_eq!(client.state_store.get(&state_key).await.expect("get should succeed"), None);
     }
 }

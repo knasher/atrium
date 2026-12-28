@@ -1,6 +1,7 @@
 mod behaviors;
 mod custom_labels;
 mod mutewords;
+mod profile_link;
 mod quoteposts;
 
 use crate::moderation::Moderator;
@@ -79,6 +80,7 @@ fn post_view(author: &ProfileViewBasic, text: &str, labels: Option<Vec<Label>>) 
         bookmark_count: None,
         cid: FAKE_CID.parse().expect("invalid cid"),
         debug: None,
+        edited_at: None,
         embed: None,
         indexed_at: Datetime::now(),
         labels,
@@ -103,6 +105,7 @@ fn post_view(author: &ProfileViewBasic, text: &str, labels: Option<Vec<Label>>) 
         repost_count: None,
         threadgate: None,
         uri: format!("at://{}/app.bsky.feed.post/fake", author.did.as_ref()),
+        view_count: None,
         viewer: None,
     }
     .into()
