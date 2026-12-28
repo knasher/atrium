@@ -219,3 +219,32 @@ mod actor {
         }
     }
 }
+
+#[cfg(feature = "namespace-appbsky")]
+mod embed {
+    use super::assert_fully_typed;
+    use atrium_api::app::bsky::embed::external::{ColorRgbData, ViewExternalSourceTheme};
+    use serde_json::{Value, from_str, from_value, to_value};
+
+    /// `app.bsky.embed.external#viewExternalSourceTheme` names its colors
+    /// `backgroundRGB` and so on. `rename_all = "camelCase"` cannot rebuild such a
+    /// name from the snake_case field (it gives `backgroundRgb`), so the field must
+    /// carry its JSON name explicitly. Otherwise the value silently lands in
+    /// `extra_data` and the typed field stays `None`.
+    #[test]
+    fn json_name_that_camel_case_cannot_rebuild_is_kept() {
+        const JSON: &str = r#"{ "backgroundRGB": { "r": 1, "g": 2, "b": 3 } }"#;
+
+        let value: Value = from_str(JSON).expect("valid JSON");
+        let theme: ViewExternalSourceTheme =
+            from_value(value.clone()).expect("deserialize viewExternalSourceTheme");
+
+        assert_eq!(theme.background_rgb.as_deref(), Some(&ColorRgbData { b: 3, g: 2, r: 1 }));
+        assert_fully_typed(&theme.extra_data, "viewExternalSourceTheme");
+        assert_eq!(
+            to_value(&theme).expect("re-serialize"),
+            value,
+            "round-trip changed the payload"
+        );
+    }
+}

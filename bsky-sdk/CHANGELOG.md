@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0](https://github.com/atrium-rs/atrium/compare/bsky-sdk-v0.2.0...bsky-sdk-v0.3.0) - 2026-12-16
+
+### Added
+
+- Add Moderator::moderate_profile_link to bsky-sdk ([#358](https://github.com/atrium-rs/atrium/pull/358))
+- [**breaking**] Update API, based on the latest lexicon schemas ([#352](https://github.com/atrium-rs/atrium/pull/352))
+
+### Fixed
+
+- detect parenthesis independently from punctuation ending links ([#344](https://github.com/atrium-rs/atrium/pull/344))
+- [**breaking**] Return an error instead of panicking in TryFromUnknown ([#357](https://github.com/atrium-rs/atrium/pull/357))
+
+## [0.2.0](https://github.com/atrium-rs/atrium/compare/bsky-sdk-v0.1.24...bsky-sdk-v0.2.0) - 2026-10-27
+
+### Added
+
+- Update API, based on the latest lexicon schemas ([#346](https://github.com/atrium-rs/atrium/pull/346))
+
+### Changed
+
+- [**breaking**] Update `atrium-api` to 0.26, re-exported as `bsky_sdk::api`
+- [**breaking**] Remove `prioritize_followed_users` from `ThreadViewPreferenceData`, as the lexicon no longer has `prioritizeFollowedUsers` ([#346](https://github.com/atrium-rs/atrium/pull/346))
+
 ## [0.1.24](https://github.com/atrium-rs/atrium/compare/bsky-sdk-v0.1.23...bsky-sdk-v0.1.24) - 2026-03-25
 
 ### Other

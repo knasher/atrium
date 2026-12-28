@@ -10,12 +10,12 @@ use atrium_api::app::bsky::embed::record::{ViewData, ViewRecordData, ViewRecordR
 use atrium_api::app::bsky::feed::defs::{PostView, PostViewEmbedRefs};
 use atrium_api::com::atproto::label::defs::{Label, LabelValueDefinitionData};
 use atrium_api::types::string::Datetime;
-use atrium_api::types::{TryIntoUnknown, Union};
+use atrium_api::types::{TryIntoUnknown, Union, Unknown};
 use std::collections::HashMap;
 
-fn embed_record_view(
+pub(super) fn embed_record_view(
     author: &ProfileViewBasic,
-    record: &atrium_api::app::bsky::feed::post::Record,
+    value: Unknown,
     labels: Option<Vec<Label>>,
 ) -> Union<PostViewEmbedRefs> {
     Union::Refs(PostViewEmbedRefs::AppBskyEmbedRecordView(Box::new(
@@ -24,15 +24,18 @@ fn embed_record_view(
                 ViewRecordData {
                     author: author.clone(),
                     cid: FAKE_CID.parse().expect("invalid cid"),
+                    edited_at: None,
                     embeds: None,
                     indexed_at: Datetime::now(),
                     labels,
                     like_count: None,
+                    op_thread_post_count: None,
+                    op_thread_post_index: None,
                     quote_count: None,
                     reply_count: None,
                     repost_count: None,
                     uri: format!("at://{}/app.bsky.feed.post/fake", author.did.as_ref()),
-                    value: record.try_into_unknown().expect("failed to convert record to unknown"),
+                    value,
                 }
                 .into(),
             ))),
@@ -45,7 +48,7 @@ fn quoted_post(profile_labels: Option<Vec<Label>>, post_labels: Option<Vec<Label
     let mut quoted = post_view(&profile_view_basic("bob.test", Some("Bob"), None), "Hello", None);
     quoted.embed = Some(embed_record_view(
         &profile_view_basic("carla.test", Some("Carla"), profile_labels),
-        &atrium_api::app::bsky::feed::post::RecordData {
+        atrium_api::app::bsky::feed::post::RecordData {
             created_at: Datetime::now(),
             embed: None,
             entities: None,
@@ -56,7 +59,8 @@ fn quoted_post(profile_labels: Option<Vec<Label>>, post_labels: Option<Vec<Label
             tags: None,
             text: String::from("Quoted post text"),
         }
-        .into(),
+        .try_into_unknown()
+        .expect("failed to convert record to unknown"),
         post_labels,
     ));
     quoted
